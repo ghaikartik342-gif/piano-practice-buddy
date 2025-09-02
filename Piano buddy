@@ -1,0 +1,60 @@
+// Full Flutter app: Piano Practice Buddy // File: pubspec.yaml and lib/main.dart are included below.
+
+// --- pubspec.yaml --- name: piano_practice_buddy description: Piano Practice Buddy - Video + MIDI + Falling Notes (personal) publish_to: 'none' version: 0.1.0
+
+environment: sdk: '>=2.18.0 <3.0.0'
+
+dependencies: flutter: sdk: flutter cupertino_icons: ^1.0.2 video_player: ^2.5.1 file_picker: ^5.2.3 flutter_midi_command: ^0.6.7 dart_midi: ^0.2.0 provider: ^6.0.5
+
+flutter: uses-material-design: true assets: - assets/
+
+// --- lib/main.dart --- import 'dart:async'; import 'dart:io'; import 'dart:math';
+
+import 'package:dart_midi/dart_midi.dart'; import 'package:file_picker/file_picker.dart'; import 'package:flutter/material.dart'; import 'package:flutter/services.dart'; import 'package:flutter_midi_command/flutter_midi_command.dart'; import 'package:provider/provider.dart'; import 'package:video_player/video_player.dart';
+
+void main() { runApp(ChangeNotifierProvider(create: (_) => AppState(), child: const MyApp())); }
+
+class AppState extends ChangeNotifier { List<ExpectedNote> expected = []; int correct = 0; int missed = 0; int extras = 0; int toleranceMs = 120; int offsetMs = 0; double playbackRate = 1.0;
+
+void resetStats() { for (final e in expected) { e.matched = false; e.matchedAt = null; } correct = missed = extras = 0; notifyListeners(); }
+
+double accuracy() { final denom = correct + missed + extras; if (denom == 0) return 100.0; return 100.0 * (correct / denom); } }
+
+class ExpectedNote { final int pitch; final int timeMs; // when expected bool matched = false; int? matchedAt; ExpectedNote({required this.pitch, required this.timeMs}); }
+
+class MyApp extends StatelessWidget { const MyApp({Key? key}) : super(key: key);
+
+@override Widget build(BuildContext context) { return MaterialApp( title: 'Piano Practice Buddy', theme: ThemeData(primarySwatch: Colors.indigo), home: const HomePage(), ); } }
+
+class HomePage extends StatefulWidget { const HomePage({Key? key}) : super(key: key);
+
+@override State<HomePage> createState() => _HomePageState(); }
+
+class _HomePageState extends State<HomePage> { VideoPlayerController? _videoController; final MidiCommand _midiCommand = MidiCommand(); StreamSubscription? _midiSub; List<MidiDevice> devices = []; MidiDevice? connectedDevice; Timer? _tickTimer;
+
+@override void initState() { super.initState(); _scanDevices(); tickTimer = Timer.periodic(const Duration(milliseconds: 33), () => setState(() {})); }
+
+@override void dispose() { _midiSub?.cancel(); _videoController?.dispose(); _tickTimer?.cancel(); super.dispose(); }
+
+Future<void> _scanDevices() async { try { final d = await _midiCommand.devices; setState(() { devices = d; }); } catch (e) { // ignore } }
+
+Future<void> _connect(MidiDevice d) async { try { await _midiCommand.connectToDevice(d); _midiSub?.cancel(); _midiSub = _midiCommand.onMidiDataReceived?.listen(_onMidiData); setState(() { connectedDevice = d; }); ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Connected ${d.name}'))); } catch (e) { ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Connect failed: $e'))); } }
+
+void _onMidiData(MidiPacket packet) { final data = packet.data; if (data.isEmpty) return; final status = data[0] & 0xF0; if (status == 0x90 && data.length >= 3 && data[2] > 0) { final pitch = data[1]; _notePlayed(pitch); } }
+
+void _notePlayed(int pitch) { final app = Provider.of<AppState>(context, listen: false); final nowMs = (_videoController?.value.position.inMilliseconds ?? 0) + app.offsetMs; // mark missed for (final ev in app.expected.where((e) => !e.matched && e.timeMs + app.toleranceMs < nowMs)) { ev.matched = false; // remains false app.missed += 1; } // find best matching expected ExpectedNote? best; int? bestErr; for (final ev in app.expected) { if (ev.matched) continue; if (ev.pitch != pitch) continue; final err = (ev.timeMs - nowMs).abs(); if (err <= app.toleranceMs && (bestErr == null || err < bestErr)) { best = ev; bestErr = err; } } if (best != null) { best.matched = true; best.matchedAt = nowMs; app.correct += 1; } else { app.extras += 1; } app.notifyListeners(); }
+
+Future<void> _pickVideo() async { final res = await FilePicker.platform.pickFiles(type: FileType.video); if (res == null || res.files.isEmpty) return; final path = res.files.single.path!; _videoController?.dispose(); _videoController = VideoPlayerController.file(File(path)); await _videoController!.initialize(); _videoController!.setLooping(false); setState(() {}); }
+
+Future<void> _pickMidi() async { final res = await FilePicker.platform.pickFiles(type: FileType.custom, allowedExtensions: ['mid', 'midi']); if (res == null || res.files.isEmpty) return; final path = res.files.single.path!; await _loadMidi(path); }
+
+Future<void> _loadMidi(String path) async { try { final bytes = await File(path).readAsBytes(); final parser = MidiParser(); final midi = parser.parseMidiFromBuffer(bytes); final ppq = midi.header.ticksPerBeat ?? 480; // Build simple tempo map (if tempo events exist, we use first one). A full tempo map requires reading meta events. int tempo = 500000; // default microseconds per quarter note (120bpm) // extract first set_tempo if any for (var track in midi.tracks) { for (var e in track) { if (e.type == 'set_tempo') { tempo = (e as SetTempoEvent).microsecondsPerBeat ?? tempo; break; } } } List<ExpectedNote> events = []; for (var track in midi.tracks) { int tick = 0; for (var e in track) { tick += e.deltaTime; if (e is NoteOnEvent && (e.velocity ?? 0) > 0) { final ms = ((tick / ppq) * (tempo / 1000)).round(); events.add(ExpectedNote(pitch: e.noteNumber!, timeMs: ms)); } } } events.sort((a, b) => a.timeMs.compareTo(b.timeMs)); final app = Provider.of<AppState>(context, listen: false); app.expected = events; app.resetStats(); ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Loaded MIDI with ${events.length} notes'))); } catch (e) { ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('MIDI load error: $e'))); } }
+
+@override Widget build(BuildContext context) { final app = Provider.of<AppState>(context); return Scaffold( appBar: AppBar(title: const Text('Piano Practice Buddy')), body: Padding( padding: const EdgeInsets.all(12.0), child: Column(children: [ Row(children: [ ElevatedButton.icon(onPressed: _pickVideo, icon: const Icon(Icons.video_library), label: const Text('Pick Video')), const SizedBox(width: 8), ElevatedButton.icon(onPressed: _pickMidi, icon: const Icon(Icons.music_note), label: const Text('Pick MIDI')), const SizedBox(width: 8), ElevatedButton.icon(onPressed: _scanDevices, icon: const Icon(Icons.refresh), label: const Text('Scan MIDI')), const SizedBox(width: 8), DropdownButton<MidiDevice?>( value: connectedDevice, hint: const Text('MIDI device'), items: devices.map((d) => DropdownMenuItem(value: d, child: Text(d.name ?? d.id ?? ''))).toList(), onChanged: (d) => _connect(d!), ), ]), const SizedBox(height: 8), Expanded( child: Column(children: [ if (_videoController != null && _videoController!.value.isInitialized) AspectRatio(aspectRatio: _videoController!.value.aspectRatio, child: VideoPlayer(_videoController!)) else Container(height: 200, color: Colors.black12, child: const Center(child: Text('No video'))), const SizedBox(height: 8), // Controls Row(children: [ ElevatedButton(onPressed: () => _videoController?.play(), child: const Text('Play')), const SizedBox(width: 8), ElevatedButton(onPressed: () => _videoController?.pause(), child: const Text('Pause')), const SizedBox(width: 8), ElevatedButton(onPressed: () => app.resetStats(), child: const Text('Reset')), const SizedBox(width: 16), const Text('Rate'), Slider(value: app.playbackRate, min: 0.5, max: 1.5, onChanged: (v) { app.playbackRate = v; _videoController?.setPlaybackSpeed(v); app.notifyListeners(); }), ]), const SizedBox(height: 8), // Falling notes area Expanded(child: Stack(children: [ Positioned.fill(child: CustomPaint(painter: FallingNotesPainter(app.expected, _videoController?.value.position.inMilliseconds ?? 0, app.toleranceMs))), // overlay stats Positioned(top: 8, right: 8, child: Card(child: Padding(padding: const EdgeInsets.all(8.0), child: Column(children: [Text('Correct: ${app.correct}'), Text('Missed: ${app.missed}'), Text('Extra: ${app.extras}'), Text('Acc: ${app.accuracy().toStringAsFixed(2)}%')])))), ])), const SizedBox(height: 8), // Settings Row(children: [ const Text('Tolerance (ms):'), Expanded(child: Slider(value: app.toleranceMs.toDouble(), min: 20, max: 500, onChanged: (v) { app.toleranceMs = v.round(); app.notifyListeners(); })), Text('${app.toleranceMs}'), ]), Row(children: [ const Text('Offset (ms):'), Expanded(child: Slider(value: app.offsetMs.toDouble(), min: -2000, max: 2000, onChanged: (v) { app.offsetMs = v.round(); app.notifyListeners(); })), Text('${app.offsetMs}'), ]), ]), ), ]), ), ); } }
+
+class FallingNotesPainter extends CustomPainter { final List<ExpectedNote> notes; final int nowMs; final int tolMs; FallingNotesPainter(this.notes, this.nowMs, this.tolMs);
+
+@override void paint(Canvas canvas, Size size) { final paint = Paint()..style = PaintingStyle.fill; final noteWidth = size.width / 52.0; // show 52 key range visually final baseY = size.height - 40; // time window (ms) we display from now to future final windowMs = 4000; // 4 second falling window for (final n in notes) { if (n.timeMs < nowMs - 500) continue; // too early if (n.timeMs > nowMs + windowMs) continue; // too far final rel = (n.timeMs - nowMs) / windowMs; // 0..1 final y = baseY - (rel * (size.height - 80)); final x = ((n.pitch % 52) * noteWidth); // naive mapping if (n.matched) { paint.color = Colors.green.withOpacity(0.9); } else if ((n.timeMs - nowMs).abs() <= tolMs) { paint.color = Colors.amber.withOpacity(0.9); } else { paint.color = Colors.blueGrey.withOpacity(0.6); } final r = Rect.fromLTWH(x, y, noteWidth - 2, 12); canvas.drawRRect(RRect.fromRectAndRadius(r, const Radius.circular(3)), paint); } // draw keyboard base final kbPaint = Paint()..color = Colors.grey.shade300; canvas.drawRect(Rect.fromLTWH(0, baseY + 12, size.width, 28), kbPaint); }
+
+@override bool shouldRepaint(covariant FallingNotesPainter old) => true; }
+
